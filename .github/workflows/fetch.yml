@@ -76,32 +76,9 @@ jobs:
           --token "$PIPELINE_TOKEN" --region "${{ inputs.region || 'us' }}"
           --poll-seconds 180 --max-concurrent 4
 
-      - name: Check upstream mirrors
-        id: mirrors
-        env:
-          GITHUB_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
-        run: |
-          ready=false
-          for tool in neofreebird apollo; do
-            set +e
-            python tools/public_log.py --stage "mirror-$tool" \
-              --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" -- \
-              python "tools/fetch_${tool}.py" --check \
-              --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN"
-            status=$?
-            set -e
-            if [ "$status" -eq 3 ]; then
-              ready=true
-            elif [ "$status" -ne 0 ]; then
-              echo "mirror-$tool: check failed (exit $status)"
-            fi
-          done
-          echo "ready=$ready" >> "$GITHUB_OUTPUT"
-
       - name: Dispatch pipeline
         if: >-
           steps.fetch.outputs.changed == 'true' ||
-          steps.mirrors.outputs.ready == 'true' ||
           inputs.force-dispatch == true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

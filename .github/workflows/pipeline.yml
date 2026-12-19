@@ -166,72 +166,11 @@ jobs:
           python tools/normalize_ipas.py --repository "$PIPELINE_REPO"
           --source-tag drafts --destination-tag ipas --delete-source
 
-  neofreebird:
+  source:
     needs: normalize
     if: >-
       !cancelled() &&
       (needs.normalize.result == 'success' || needs.normalize.result == 'skipped')
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - name: Check out private pipeline repository
-        uses: actions/checkout@v7
-        with:
-          repository: ${{ vars.PIPELINE_REPO }}
-          token: ${{ secrets.PIPELINE_TOKEN }}
-          ref: main
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-
-      - name: Mirror latest sideloaded X IPA
-        env:
-          GITHUB_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
-        run: >-
-          python tools/public_log.py --stage neofreebird
-          --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" --
-          python tools/fetch_neofreebird.py --repository "$PIPELINE_REPO"
-          --token "$PIPELINE_TOKEN"
-
-  apollo:
-    needs: [normalize, neofreebird]
-    if: >-
-      !cancelled() &&
-      (needs.normalize.result == 'success' || needs.normalize.result == 'skipped') &&
-      (needs.neofreebird.result == 'success' || needs.neofreebird.result == 'skipped')
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - name: Check out private pipeline repository
-        uses: actions/checkout@v7
-        with:
-          repository: ${{ vars.PIPELINE_REPO }}
-          token: ${{ secrets.PIPELINE_TOKEN }}
-          ref: main
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-
-      - name: Mirror latest Apollo-Reborn IPA
-        env:
-          GITHUB_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
-        run: >-
-          python tools/public_log.py --stage apollo
-          --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" --
-          python tools/fetch_apollo.py --repository "$PIPELINE_REPO"
-          --token "$PIPELINE_TOKEN"
-
-  source:
-    needs: [normalize, neofreebird, apollo]
-    if: >-
-      !cancelled() &&
-      (needs.normalize.result == 'success' || needs.normalize.result == 'skipped') &&
-      (needs.neofreebird.result == 'success' || needs.neofreebird.result == 'skipped') &&
-      (needs.apollo.result == 'success' || needs.apollo.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
