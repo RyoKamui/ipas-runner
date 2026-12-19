@@ -102,7 +102,7 @@ jobs:
           python tools/public_log.py --stage ensure-releases \
             --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" -- \
             bash -euo pipefail -c '
-              for tag in drafts dylibs; do
+              for tag in raw drafts dylibs; do
                 python tools/release_api.py ensure "$tag" \
                   --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" \
                   --title "$tag" --notes "Automated storage list"
@@ -140,15 +140,21 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Ensure canonical IPA release exists
+      - name: Ensure drafts and canonical IPA releases exist
         env:
           GITHUB_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
-        run: >-
-          python tools/public_log.py --stage ensure-ipas
-          --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" --
-          python tools/release_api.py ensure ipas --repository "$PIPELINE_REPO"
-          --title "IPAs"
-          --notes "Validated IPA assets named from their embedded bundle metadata."
+        run: |
+          python tools/public_log.py --stage ensure-releases \
+            --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" -- \
+            bash -euo pipefail -c '
+              python tools/release_api.py ensure drafts \
+                --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" \
+                --title drafts --notes "Automated storage list"
+              python tools/release_api.py ensure ipas \
+                --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" \
+                --title "IPAs" \
+                --notes "Validated IPA assets named from their embedded bundle metadata."
+            '
 
       - name: Normalize draft assets
         id: normalize
@@ -271,35 +277,12 @@ jobs:
       - name: Create or update source release
         env:
           GITHUB_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
-        run: |
-          python tools/public_log.py --stage source-publish \
-            --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" -- \
-            bash -euo pipefail -c '
-              python tools/release_api.py ensure "$SOURCE_RELEASE_TAG" \
-                --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" \
-                --title "Feather repository source" \
-                --notes "Generated automatically from published IPA assets. Do not upload IPAs to this release."
-              assets=(assets/ipas-source-icon.png)
-              while IFS= read -r -d "" icon; do
-                assets+=("$icon")
-              done < <(find source-output/icons -type f -name "*.jpg" -print0 2>/dev/null || true)
-              assets+=(source-output/repo.json)
-              python tools/release_api.py upload "$SOURCE_RELEASE_TAG" "${assets[@]}" \
-                --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" --clobber
-              source_icon="$(basename assets/ipas-source-icon.png)"
-              while IFS= read -r asset; do
-                if [ "$asset" = "$source_icon" ]; then
-                  continue
-                fi
-                case "${asset,,}" in
-                  *.png|*.jpg|*.jpeg)
-                    python tools/release_api.py delete-asset "$SOURCE_RELEASE_TAG" "$asset" \
-                      --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN"
-                    ;;
-                esac
-              done < <(python tools/release_api.py list-assets "$SOURCE_RELEASE_TAG" \
-                --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN")
-            '
+        run: >-
+          python tools/public_log.py --stage source-publish
+          --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" --
+          python tools/publish_source_assets.py --repository "$PIPELINE_REPO"
+          --token "$PIPELINE_TOKEN" --tag "$SOURCE_RELEASE_TAG"
+          --output-dir source-output --source-icon assets/ipas-source-icon.png
 
       - name: Update README version report
         env:
