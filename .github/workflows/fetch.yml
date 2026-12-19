@@ -1,0 +1,137 @@
+name: IPA fetch (GitHub fallback)
+
+on:
+  schedule:
+    - cron: "0 0 * * *"
+  workflow_dispatch:
+    inputs:
+      region:
+        description: App Store region used for downloads and decryption requests
+        required: true
+        default: us
+        type: string
+      force-dispatch:
+        description: Dispatch the pipeline even when nothing new was staged
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: ipa-pipeline
+  cancel-in-progress: false
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    services:
+      flaresolverr:
+        image: ghcr.io/flaresolverr/flaresolverr:v3.5.0
+        ports:
+          - 8191:8191
+        options: >-
+          --shm-size=1g
+    env:
+      PIPELINE_REPO: ${{ vars.PIPELINE_REPO }}
+      PIPELINE_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+    steps:
+      - name: Check out private pipeline repository
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ vars.PIPELINE_REPO }}
+          token: ${{ secrets.PIPELINE_TOKEN }}
+          ref: main
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install browser-fingerprinted client
+        run: pip install "curl_cffi>=0.7,<1"
+
+      - name: Ensure raw release exists
+        env:
+          GITHUB_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+        run: >-
+          python tools/public_log.py --stage ensure-raw
+          --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" --
+          python tools/release_api.py ensure raw --repository "$PIPELINE_REPO"
+          --title raw --notes "Automated storage list"
+
+      - name: Fetch the newest builds into raw
+        id: fetch
+        env:
+          GITHUB_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+          GH_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+          FLARESOLVERR_URL: http://localhost:8191
+        run: >-
+          python tools/public_log.py --stage fetch
+          --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" --
+          python tools/fetch_decrypted.py --repository "$PIPELINE_REPO"
+          --token "$PIPELINE_TOKEN" --region "${{ inputs.region || 'us' }}"
+          --poll-seconds 180 --max-concurrent 4
+
+      - name: Check upstream mirrors
+        id: mirrors
+        env:
+          GITHUB_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+        run: |
+          ready=false
+          for tool in neofreebird apollo; do
+            set +e
+            python tools/public_log.py --stage "mirror-$tool" \
+              --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" -- \
+              python "tools/fetch_${tool}.py" --check \
+              --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN"
+            status=$?
+            set -e
+            if [ "$status" -eq 3 ]; then
+              ready=true
+            elif [ "$status" -ne 0 ]; then
+              echo "mirror-$tool: check failed (exit $status)"
+            fi
+          done
+          echo "ready=$ready" >> "$GITHUB_OUTPUT"
+
+      - name: Dispatch pipeline
+        if: >-
+          steps.fetch.outputs.changed == 'true' ||
+          steps.mirrors.outputs.ready == 'true' ||
+          inputs.force-dispatch == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh workflow run pipeline.yml --repo "$GITHUB_REPOSITORY" -f skip-fetch=true
+
+  heartbeat:
+    needs: fetch
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out public runner repository
+        uses: actions/checkout@v7
+
+      - name: Update heartbeat
+        run: |
+          mkdir -p .github
+          date -u +'%Y-%m-%dT%H:%M:%SZ' > .github/heartbeat
+          git config user.name "ipas-pipeline[bot]"
+          git config user.email "ipas-pipeline@users.noreply.github.com"
+          git add .github/heartbeat
+          if git diff --cached --quiet; then
+            exit 0
+          fi
+          git commit -m "Update heartbeat"
+          for attempt in 1 2 3; do
+            if git push; then
+              exit 0
+            fi
+            git pull --rebase --autostash origin "${GITHUB_REF_NAME:-main}"
+          done
+          git push

@@ -1,0 +1,37 @@
+name: Deploy GitHub IPA proxy
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-ipas-github-worker
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out private pipeline repository
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ vars.PIPELINE_REPO }}
+          token: ${{ secrets.PIPELINE_TOKEN }}
+          ref: main
+          path: pipeline
+
+      - name: Update secret and deploy Worker
+        uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: pipeline/worker
+          wranglerVersion: "4"
+          command: deploy --config wrangler.jsonc
+          secrets: |
+            PRIVATE_REPO_READ_TOKEN
+        env:
+          PRIVATE_REPO_READ_TOKEN: ${{ secrets.PRIVATE_REPO_READ_TOKEN }}

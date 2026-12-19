@@ -1,0 +1,343 @@
+name: IPA pipeline (GitHub fallback)
+
+on:
+  workflow_dispatch:
+    inputs:
+      region:
+        description: App Store region used for downloads and decryption requests
+        required: true
+        default: us
+        type: string
+      skip-fetch:
+        description: Skip the fetch job (intake already staged builds in raw)
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: ipa-pipeline
+  cancel-in-progress: false
+
+env:
+  PIPELINE_REPO: ${{ vars.PIPELINE_REPO }}
+  PIPELINE_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+
+jobs:
+  fetch:
+    if: inputs.skip-fetch != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    services:
+      flaresolverr:
+        image: ghcr.io/flaresolverr/flaresolverr:v3.5.0
+        ports:
+          - 8191:8191
+        options: >-
+          --shm-size=1g
+    steps:
+      - name: Check out private pipeline repository
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ vars.PIPELINE_REPO }}
+          token: ${{ secrets.PIPELINE_TOKEN }}
+          ref: main
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install browser-fingerprinted client
+        run: pip install "curl_cffi>=0.7,<1"
+
+      - name: Ensure raw release exists
+        env:
+          GITHUB_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+        run: >-
+          python tools/public_log.py --stage ensure-raw
+          --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" --
+          python tools/release_api.py ensure raw --repository "$PIPELINE_REPO"
+          --title raw --notes "Automated storage list"
+
+      - name: Fetch the newest builds into raw
+        env:
+          GITHUB_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+          GH_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+          FLARESOLVERR_URL: http://localhost:8191
+        run: >-
+          python tools/public_log.py --stage fetch
+          --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" --
+          python tools/fetch_decrypted.py --repository "$PIPELINE_REPO"
+          --token "$PIPELINE_TOKEN" --region "${{ inputs.region || 'us' }}"
+          --poll-seconds 180 --max-concurrent 4
+
+  inject:
+    needs: fetch
+    if: >-
+      !cancelled() &&
+      (needs.fetch.result == 'success' || needs.fetch.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Check out private pipeline repository
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ vars.PIPELINE_REPO }}
+          token: ${{ secrets.PIPELINE_TOKEN }}
+          ref: main
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Ensure drafts and dylibs releases exist
+        env:
+          GITHUB_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+        run: |
+          python tools/public_log.py --stage ensure-releases \
+            --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" -- \
+            bash -euo pipefail -c '
+              for tag in drafts dylibs; do
+                python tools/release_api.py ensure "$tag" \
+                  --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" \
+                  --title "$tag" --notes "Automated storage list"
+              done
+            '
+
+      - name: Inject mapped dylibs and binary patches
+        id: inject
+        env:
+          GITHUB_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+        run: >-
+          python tools/public_log.py --stage inject
+          --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" --
+          python tools/inject_ipas.py --repository "$PIPELINE_REPO"
+          --source-tag raw --destination-tag drafts --dylibs-tag dylibs
+          --delete-source
+
+  normalize:
+    needs: inject
+    if: >-
+      !cancelled() &&
+      (needs.inject.result == 'success' || needs.inject.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Check out private pipeline repository
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ vars.PIPELINE_REPO }}
+          token: ${{ secrets.PIPELINE_TOKEN }}
+          ref: main
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Ensure canonical IPA release exists
+        env:
+          GITHUB_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+        run: >-
+          python tools/public_log.py --stage ensure-ipas
+          --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" --
+          python tools/release_api.py ensure ipas --repository "$PIPELINE_REPO"
+          --title "IPAs"
+          --notes "Validated IPA assets named from their embedded bundle metadata."
+
+      - name: Normalize draft assets
+        id: normalize
+        env:
+          GITHUB_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+        run: >-
+          python tools/public_log.py --stage normalize
+          --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" --
+          python tools/normalize_ipas.py --repository "$PIPELINE_REPO"
+          --source-tag drafts --destination-tag ipas --delete-source
+
+  neofreebird:
+    needs: normalize
+    if: >-
+      !cancelled() &&
+      (needs.normalize.result == 'success' || needs.normalize.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out private pipeline repository
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ vars.PIPELINE_REPO }}
+          token: ${{ secrets.PIPELINE_TOKEN }}
+          ref: main
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Mirror latest sideloaded X IPA
+        env:
+          GITHUB_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+        run: >-
+          python tools/public_log.py --stage neofreebird
+          --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" --
+          python tools/fetch_neofreebird.py --repository "$PIPELINE_REPO"
+          --token "$PIPELINE_TOKEN"
+
+  apollo:
+    needs: [normalize, neofreebird]
+    if: >-
+      !cancelled() &&
+      (needs.normalize.result == 'success' || needs.normalize.result == 'skipped') &&
+      (needs.neofreebird.result == 'success' || needs.neofreebird.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out private pipeline repository
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ vars.PIPELINE_REPO }}
+          token: ${{ secrets.PIPELINE_TOKEN }}
+          ref: main
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Mirror latest Apollo-Reborn IPA
+        env:
+          GITHUB_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+        run: >-
+          python tools/public_log.py --stage apollo
+          --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" --
+          python tools/fetch_apollo.py --repository "$PIPELINE_REPO"
+          --token "$PIPELINE_TOKEN"
+
+  source:
+    needs: [normalize, neofreebird, apollo]
+    if: >-
+      !cancelled() &&
+      (needs.normalize.result == 'success' || needs.normalize.result == 'skipped') &&
+      (needs.neofreebird.result == 'success' || needs.neofreebird.result == 'skipped') &&
+      (needs.apollo.result == 'success' || needs.apollo.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      SOURCE_RELEASE_TAG: feather-source
+      IPA_RELEASE_TAG: ipas
+    steps:
+      - name: Check out private pipeline repository
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ vars.PIPELINE_REPO }}
+          token: ${{ secrets.PIPELINE_TOKEN }}
+          ref: main
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Restore App Store lookup cache
+        env:
+          GITHUB_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+        run: |
+          python tools/public_log.py --stage restore-cache \
+            --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" -- \
+            python tools/release_api.py download "$SOURCE_RELEASE_TAG" \
+              --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" \
+              --pattern "itunes-cache.json" --output itunes-cache.json || true
+
+      - name: Build source from release assets
+        env:
+          GITHUB_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+          ITUNES_CACHE_PATH: itunes-cache.json
+        run: >-
+          python tools/public_log.py --stage source
+          --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" --
+          python tools/build_source.py --repository "$PIPELINE_REPO"
+          --catalog-tag "$SOURCE_RELEASE_TAG" --ipa-tag "$IPA_RELEASE_TAG"
+          --token "$PIPELINE_TOKEN" --download-token "$PIPELINE_TOKEN"
+
+      - name: Validate generated JSON
+        run: python -m json.tool source-output/repo.json >/dev/null
+
+      - name: Create or update source release
+        env:
+          GITHUB_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+        run: |
+          python tools/public_log.py --stage source-publish \
+            --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" -- \
+            bash -euo pipefail -c '
+              python tools/release_api.py ensure "$SOURCE_RELEASE_TAG" \
+                --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" \
+                --title "Feather repository source" \
+                --notes "Generated automatically from published IPA assets. Do not upload IPAs to this release."
+              assets=(assets/ipas-source-icon.png)
+              while IFS= read -r -d "" icon; do
+                assets+=("$icon")
+              done < <(find source-output/icons -type f -name "*.jpg" -print0 2>/dev/null || true)
+              assets+=(source-output/repo.json)
+              python tools/release_api.py upload "$SOURCE_RELEASE_TAG" "${assets[@]}" \
+                --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" --clobber
+              source_icon="$(basename assets/ipas-source-icon.png)"
+              while IFS= read -r asset; do
+                if [ "$asset" = "$source_icon" ]; then
+                  continue
+                fi
+                case "${asset,,}" in
+                  *.png|*.jpg|*.jpeg)
+                    python tools/release_api.py delete-asset "$SOURCE_RELEASE_TAG" "$asset" \
+                      --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN"
+                    ;;
+                esac
+              done < <(python tools/release_api.py list-assets "$SOURCE_RELEASE_TAG" \
+                --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN")
+            '
+
+      - name: Update README version report
+        env:
+          GITHUB_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+          ITUNES_CACHE_PATH: itunes-cache.json
+        run: |
+          python tools/public_log.py --stage readme \
+            --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" -- \
+            python tools/update_readme.py
+
+      - name: Save App Store lookup cache
+        env:
+          GITHUB_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+        run: |
+          if [ -f itunes-cache.json ]; then
+            python tools/public_log.py --stage save-cache \
+              --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" -- \
+              python tools/release_api.py upload "$SOURCE_RELEASE_TAG" itunes-cache.json \
+                --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" --clobber
+          fi
+
+      - name: Commit README version report
+        run: |
+          python tools/public_log.py --stage readme-commit \
+            --repository "$PIPELINE_REPO" --token "$PIPELINE_TOKEN" -- \
+            bash -euo pipefail -c '
+              git config user.name "ipas-pipeline[bot]"
+              git config user.email "ipas-pipeline@users.noreply.github.com"
+              git add README.md
+              if git diff --cached --quiet; then
+                exit 0
+              fi
+              git commit -m "Update IPA version status"
+              for attempt in 1 2 3; do
+                if git push; then
+                  exit 0
+                fi
+                git pull --rebase --autostash origin "${GITHUB_REF_NAME:-main}"
+              done
+              git push
+            '
